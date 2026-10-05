@@ -1,0 +1,31 @@
+id = "pglira.devcontainer-agents"
+name = "Devcontainer Agents"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Show coding agents that run inside dev containers as herdr agents in the sidebar"
+platforms = ["linux"]
+
+# The watcher is a background process. The startup hook and the event hooks
+# only start it when it does not run already.
+[[startup]]
+command = ["python3", "devcontainer_agents.py", "ensure"]
+
+[[events]]
+on = "workspace.focused"
+command = ["python3", "devcontainer_agents.py", "ensure"]
+
+[[events]]
+on = "pane.created"
+command = ["python3", "devcontainer_agents.py", "ensure"]
+
+[[actions]]
+id = "restart"
+title = "Devcontainer agents: restart watcher"
+contexts = ["workspace"]
+command = ["sh", "-c", "python3 devcontainer_agents.py stop; sleep 1; exec python3 devcontainer_agents.py ensure"]
+
+[[actions]]
+id = "status"
+title = "Devcontainer agents: status"
+contexts = ["workspace"]
+command = ["python3", "devcontainer_agents.py", "status"]
