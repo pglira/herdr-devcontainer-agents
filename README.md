@@ -28,6 +28,26 @@ A small watcher (Python 3, standard library only) runs on the host:
 The watcher needs no change in the container, no relay, and no access to the
 herdr socket from the container.
 
+### macOS
+
+On macOS the containers run in a Linux VM (OrbStack, Docker Desktop), so the
+host has no `/proc` with their processes. There the watcher starts one helper
+container that shares the PID namespace of the VM and runs the same scan:
+
+```sh
+docker run -i --rm --pid=host --cap-add SYS_PTRACE --network=none python:3.13-slim ...
+```
+
+The watcher sends it one request per poll on stdin and reads the result from
+stdout; a scan takes about a millisecond. Steps 2 to 4 run on the host as on
+Linux. The helper container is named `herdr-dca-<id>`, has the label
+`herdr.plugin=devcontainer-agents`, and stops with the watcher. When Docker does
+not run, the watcher releases its panes and tries again every 30 seconds.
+
+The helper container can read the processes and the environment of all
+containers in the VM, including secrets passed as environment variables. It has
+no network, and its only output goes to the watcher.
+
 ## Requirement: forward the pane ID
 
 The exec command must forward the herdr pane ID into the container:
@@ -75,6 +95,13 @@ Optional file `config.env` in the plugin config directory
 ```sh
 # Seconds between two scans.
 POLL_SECS=1
+# How to find container processes: auto (proc on Linux, docker elsewhere),
+# proc (read the host /proc), or docker (helper container, as on macOS).
+SCANNER=auto
+# Image of the helper container (needs python3).
+SCAN_IMAGE=python:3.13-slim
+# Path of the docker CLI, if it is not in PATH or a usual place.
+DOCKER=/usr/local/bin/docker
 # Process names to treat as agents, as name or name:herdr-label.
 # This list replaces the default list.
 AGENTS="claude codex cursor-agent:cursor"
@@ -84,7 +111,12 @@ Restart the watcher after a change.
 
 ## Limits
 
-- Linux only (it reads `/proc`).
+- Linux and macOS. On macOS Docker must run, and the first start pulls the
+  helper image.
+- After an agent process (for example `pi`) exits on the host in a pane, herdr
+  ignores reports of that agent in the pane until it detects an agent process on
+  the host there again. So an agent that you start in a container in a pane
+  where the same agent ran on the host stays hidden; use a new pane.
 - herdr does not resume a container agent after a server restart.
 - Pane IDs are unique only in one herdr session. If two sessions have the same
   pane ID and the exec command does not show the ID in its arguments, the
