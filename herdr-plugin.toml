@@ -3,7 +3,7 @@ name = "Devcontainer Agents"
 version = "0.1.0"
 min_herdr_version = "0.9.0"
 description = "Show coding agents that run inside dev containers as herdr agents in the sidebar"
-platforms = ["linux"]
+platforms = ["linux", "macos"]
 
 # The watcher is a background process. The startup hook and the event hooks
 # only start it when it does not run already.

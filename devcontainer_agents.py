@@ -17,19 +17,29 @@ report, `agent.explain` evaluates the pane screen with the herdr manifest of the
 agent, and the watcher reports the resulting idle/working/blocked state. When
 the agent process stops, the watcher releases the pane.
 
+On macOS the containers run in a Linux VM (OrbStack, Docker Desktop), and the
+host has no /proc. There the same scan runs in a helper container that shares
+the PID namespace of the VM (`docker run --pid=host --cap-add SYS_PTRACE`). The
+watcher on the host sends it one request per poll on stdin and reads the panes
+it finds from stdout. Everything else stays on the host.
+
 Commands:
     ensure   start the watcher in the background, unless it runs already
     run      run the watcher in the foreground
     stop     stop the running watcher
     status   print the panes that the watcher holds
+    serve    answer scan requests on stdin (runs in the helper container)
 """
 
 import fcntl
 import hashlib
 import json
 import os
+import select
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import time
 
@@ -51,6 +61,15 @@ DEFAULT_AGENTS = {
     "kimi": "kimi",
     "amp": "amp",
 }
+# Image of the helper container that scans the processes of the Docker VM.
+DEFAULT_SCAN_IMAGE = "python:3.13-slim"
+# Places of the docker CLI that a plugin process may not have in PATH.
+DOCKER_PATHS = (
+    "/usr/local/bin/docker",
+    "/opt/homebrew/bin/docker",
+    os.path.expanduser("~/.orbstack/bin/docker"),
+    "/Applications/Docker.app/Contents/Resources/bin/docker",
+)
 # Interpreters whose script name identifies the program.
 INTERPRETERS = ("node", "bun", "deno", "python", "python3")
 
@@ -84,7 +103,7 @@ def instance_key():
 
 def load_config():
     """Read KEY=VALUE lines from config.env in the plugin config directory."""
-    cfg = {"POLL_SECS": "1", "AGENTS": ""}
+    cfg = {"POLL_SECS": "1", "AGENTS": "", "SCANNER": "auto", "SCAN_IMAGE": "", "DOCKER": ""}
     d = os.environ.get("HERDR_PLUGIN_CONFIG_DIR")
     if d:
         try:
@@ -103,7 +122,7 @@ def load_config():
         for item in cfg["AGENTS"].replace(",", " ").split():
             name, _, label = item.partition(":")
             agents[name] = label or name
-    return float(cfg["POLL_SECS"]), agents
+    return float(cfg["POLL_SECS"]), agents, cfg
 
 
 def log(msg):
@@ -249,6 +268,111 @@ class Scanner:
         return found
 
 
+class DockerScanner:
+    """Runs Scanner in a helper container that sees the processes of the
+    Docker VM. Used where the host has no /proc of the containers (macOS)."""
+
+    FIRST_TIMEOUT = 600.0  # the first request may wait for the image pull
+    TIMEOUT = 10.0
+    RETRY_SECS = 30.0
+
+    def __init__(self, cfg):
+        self.docker = cfg.get("DOCKER") or shutil.which("docker") or next(
+            (p for p in DOCKER_PATHS if os.access(p, os.X_OK)), "docker")
+        self.image = cfg.get("SCAN_IMAGE") or DEFAULT_SCAN_IMAGE
+        self.name = f"herdr-dca-{instance_key()}"
+        self.proc = None
+        self.buf = b""
+        self.answered = False
+        self.next_try = 0.0
+
+    def start(self):
+        with open(os.path.abspath(__file__)) as f:
+            src = f.read()
+        subprocess.run([self.docker, "rm", "-f", self.name],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = subprocess.Popen(
+            [self.docker, "run", "-i", "--rm", "--name", self.name,
+             "--label", "herdr.plugin=devcontainer-agents",
+             "--pid=host", "--cap-add", "SYS_PTRACE", "--network=none",
+             self.image, "python3", "-u", "-c", src, "serve"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
+        )
+        self.buf = b""
+        self.answered = False
+        log(f"scanner container {self.name} started ({self.image})")
+
+    def close(self):
+        if self.proc is None:
+            return
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            self.proc.kill()
+            subprocess.run([self.docker, "rm", "-f", self.name],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = None
+
+    def read_line(self, timeout):
+        fd = self.proc.stdout.fileno()
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self.buf:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                raise TimeoutError("no answer from the scanner container")
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise EOFError("the scanner container exited")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return line
+
+    def scan(self, agents):
+        """Same result as Scanner.scan. An empty result while Docker does not
+        run: the watcher then releases the panes it holds."""
+        if self.proc is None:
+            if time.monotonic() < self.next_try:
+                return {}
+            try:
+                self.start()
+            except OSError as e:
+                log(f"cannot start the scanner container: {e}")
+                self.next_try = time.monotonic() + self.RETRY_SECS
+                return {}
+        try:
+            self.proc.stdin.write((json.dumps(agents) + "\n").encode())
+            self.proc.stdin.flush()
+            line = self.read_line(self.TIMEOUT if self.answered else self.FIRST_TIMEOUT)
+            self.answered = True
+            return {pane: tuple(v) for pane, v in json.loads(line).items()}
+        except (OSError, ValueError, TimeoutError, EOFError) as e:
+            log(f"scanner container: {e}; restart in {int(self.RETRY_SECS)} s")
+            self.close()
+            self.next_try = time.monotonic() + self.RETRY_SECS
+            return {}
+
+
+def make_scanner(cfg):
+    kind = (cfg.get("SCANNER") or "auto").lower()
+    if kind == "auto":
+        kind = "proc" if sys.platform.startswith("linux") else "docker"
+    return DockerScanner(cfg) if kind == "docker" else Scanner()
+
+
+def serve():
+    """Helper container side: one JSON agent map per stdin line in, one JSON
+    {pane: [label, pid]} per line out. Exits when stdin closes."""
+    scanner = Scanner()
+    for line in sys.stdin:
+        try:
+            agents = json.loads(line)
+        except ValueError:
+            continue
+        sys.stdout.write(json.dumps(scanner.scan(agents)) + "\n")
+        sys.stdout.flush()
+
+
 def host_runs_exec(pane):
     """True if the foreground of the herdr pane is a container exec client
     that does not name a different pane in its arguments."""
@@ -274,9 +398,9 @@ def host_runs_exec(pane):
 
 
 class Watcher:
-    def __init__(self):
+    def __init__(self, scanner):
         self.held = {}  # pane -> {"agent", "pid", "state"}
-        self.scanner = Scanner()
+        self.scanner = scanner
 
     def explain(self, pane):
         r = call("agent.explain", {"target": pane})
@@ -356,8 +480,8 @@ def plugin_enabled():
 
 
 def run(lock_fd):
-    poll, agents = load_config()
-    w = Watcher()
+    poll, agents, cfg = load_config()
+    w = Watcher(make_scanner(cfg))
 
     def stop(*_):
         raise SystemExit(0)
@@ -388,6 +512,8 @@ def run(lock_fd):
     finally:
         w.release_all()
         w.save()
+        if isinstance(w.scanner, DockerScanner):
+            w.scanner.close()
         log("watcher stopped")
 
 
@@ -467,6 +593,9 @@ def main(argv):
             print(f"stopped watcher (pid {pid})")
         else:
             print("no watcher runs")
+        return 0
+    if cmd == "serve":
+        serve()
         return 0
     if cmd == "status":
         pid = running_pid()
